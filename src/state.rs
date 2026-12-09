@@ -1,0 +1,70 @@
+use std::{collections::HashMap, path::Path};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::fs;
+
+use crate::config::INSTALLED_FILE;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct InstalledPackage {
+    pub name: String,
+    pub version: String,
+    pub files: Vec<String>,
+}
+
+pub async fn load_installed() -> Result<HashMap<String, InstalledPackage>> {
+    let contents = fs::read(INSTALLED_FILE)
+        .await
+        .with_context(|| format!("reading {INSTALLED_FILE}"))?;
+    serde_json::from_slice(&contents).with_context(|| format!("parsing {INSTALLED_FILE}"))
+}
+
+pub async fn save_installed(packages: &HashMap<String, InstalledPackage>) -> Result<()> {
+    let contents = serde_json::to_vec_pretty(packages).context("serializing installed packages")?;
+    fs::write(INSTALLED_FILE, contents)
+        .await
+        .with_context(|| format!("writing {INSTALLED_FILE}"))
+}
+
+pub async fn remove_packages(
+    names: &[String],
+    installed: &mut HashMap<String, InstalledPackage>,
+) -> Result<()> {
+    for name in names {
+        let package = installed
+            .get(name)
+            .with_context(|| format!("package {name} is not installed"))?;
+        for file in package.files.iter().rev() {
+            let path = validate_installed_path(file)?;
+            match fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("removing installed file {}", path.display()))
+                }
+            }
+        }
+        installed.remove(name);
+    }
+
+    save_installed(installed).await
+}
+
+fn validate_installed_path(path: &str) -> Result<&Path> {
+    let parsed = Path::new(path);
+    let mut components = parsed.components();
+    if !matches!(components.next(), Some(std::path::Component::RootDir)) {
+        anyhow::bail!("unsafe installed path in state: {path}");
+    }
+    let remaining: Vec<_> = components.collect();
+    if remaining.is_empty()
+        || remaining
+            .iter()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        anyhow::bail!("unsafe installed path in state: {path}");
+    }
+    Ok(parsed)
+}
