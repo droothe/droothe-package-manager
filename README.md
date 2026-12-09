@@ -1,34 +1,72 @@
 # Droothe Package Manager
 
-`dpm` is a small Debian package manager MVP for `x86_64-unknown-linux-musl`.
-It downloads package indexes and archives from Debian-style repositories,
-resolves package dependencies, verifies archive SHA256 hashes, and tracks
-installed package files for removal.
+`dpm` is a lightweight, static Debian package manager built in Rust for Ranix OS.
+It reads Debian `Packages.gz` indexes, resolves dependencies recursively, verifies
+package archives with SHA256, extracts `.deb` files, and records installed files
+so packages can be removed cleanly.
+
+## Features
+
+- Index and search Debian package repositories.
+- Resolve and install dependencies recursively.
+- Verify downloaded `.deb` archives against repository SHA256 checksums.
+- Extract `ar` archives and `tar` payloads compressed with gzip, xz, or zstd.
+- Track installed files for package removal and clear downloaded archives.
+- Build as a static `x86_64-unknown-linux-musl` executable.
+
+## Ranix OS compatibility
+
+The full `update` → `search` → `install` → `remove` → `clean` lifecycle has been
+verified on `ranix-try-0.9.3-2-x86_64` running in QEMU, using `tree v2.1.0` as
+the test package.
 
 ## Build
 
-Install the Rust target and a musl cross-compilation toolchain, then build with:
+Install the Rust musl target and a suitable musl linker/toolchain, then run:
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
-The binary uses system locations under `/etc/dpm`, `/var/cache/dpm`, and
-`/var/lib/dpm`; run it with permissions to write to those locations and install
-files under `/`.
+The resulting executable is at
+`target/x86_64-unknown-linux-musl/release/dpm`.
 
-## Commands
+## Include in a Ranix initramfs
+
+Copy the release binary into the Ranix initramfs staging root at
+`usr/bin/dpm` (create the parent directory if needed), ensure it has executable
+permissions, and rebuild `initramfs.cpio` with the Ranix image build process.
+For example, from a staging root named `initramfs-root`:
+
+```sh
+install -D -m 0755 target/x86_64-unknown-linux-musl/release/dpm \
+  initramfs-root/usr/bin/dpm
+```
+
+Use the Ranix build's existing initramfs packaging step to create and include
+the updated `initramfs.cpio`.
+
+## Usage
 
 ```text
 dpm update
-dpm search <query>
-dpm install <packages...>
-dpm remove <packages...>
+dpm search <pkg>
+dpm install <pkg>
+dpm remove <pkg>
 dpm list
 dpm clean
+dpm about
 ```
 
 On first run, `dpm` creates `/etc/dpm/sources.list` with the default Debian
 Bookworm `main` repository. Source entries use the format
-`<mirror> <suite> <component...>`.
+`<mirror> <suite> <component...>`. Package indexes and archives are stored
+under `/var/lib/dpm` and `/var/cache/dpm`; installing and removing packages
+requires permission to write to the target filesystem.
+
+## Author & License
+
+Created by **Yavuz Selim Aydın** (Droothe Design,
+[droothedesign.com.tr](https://droothedesign.com.tr)).
+Licensed under the [MIT License](LICENSE).

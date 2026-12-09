@@ -12,7 +12,12 @@ use clap::{Parser, Subcommand};
 use state::InstalledPackage;
 
 #[derive(Parser)]
-#[command(name = "dpm", version, about = "Droothe Package Manager")]
+#[command(
+    name = "dpm",
+    version = "0.1.0",
+    about = "Droothe Package Manager (dpm) — Static Debian package manager for Ranix OS",
+    long_about = "Droothe Package Manager (dpm) — Lightweight, dependency-resolving static Debian (.deb) package manager built in Rust for Ranix OS by Yavuz Selim Aydın (Droothe Design)."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -26,11 +31,17 @@ enum Command {
     Remove { packages: Vec<String> },
     List,
     Clean,
+    About,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let command = Cli::parse().command;
+    if let Command::About = &command {
+        about();
+        return Ok(());
+    }
+
     config::init_directories().await?;
     match command {
         Command::Update => {
@@ -42,8 +53,20 @@ async fn main() -> Result<()> {
         Command::Remove { packages } => remove(&packages).await?,
         Command::List => list().await?,
         Command::Clean => clean().await?,
+        Command::About => unreachable!("about is handled before directory initialization"),
     }
     Ok(())
+}
+
+fn about() {
+    println!(
+        "Droothe Package Manager (dpm) v0.1.0\n\
+         Author: Yavuz Selim Aydın (Droothe Design — https://droothedesign.com.tr)\n\
+         Target: Static x86_64-unknown-linux-musl binary designed for Ranix OS\n\
+         Features: Debian Packages.gz indexing, recursive dependency resolution,\n\
+                   SHA256 verification, .deb extraction (ar + tar + gzip/xz/zstd),\n\
+                   package removal, and cache cleanup."
+    );
 }
 
 async fn search(query: &str) -> Result<()> {

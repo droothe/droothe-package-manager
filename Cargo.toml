@@ -2,6 +2,11 @@
 name = "dpm"
 version = "0.1.0"
 edition = "2021"
+authors = ["Yavuz Selim Aydın <https://droothedesign.com.tr>"]
+description = "Lightweight static Debian package manager built for Ranix OS by Droothe Design"
+homepage = "https://droothedesign.com.tr"
+repository = "https://github.com/droothe/droothe-package-manager.git"
+license = "MIT"
 
 [dependencies]
 anyhow = "1"
