@@ -1,14 +1,19 @@
-# Droothe Package Manager
+# ranix-dpm
 
 `dpm` is a lightweight, static Debian package manager built in Rust for Ranix OS.
 It reads Debian `Packages.gz` indexes, resolves dependencies recursively, verifies
 package archives with SHA256, extracts `.deb` files, and records installed files
 so packages can be removed cleanly.
 
+Repository: <https://github.com/droothe/ranix-dpm> (v0.2.0)
+
 ## Features
 
 - Index and search Debian package repositories.
 - Resolve and install dependencies recursively.
+- Install local `.deb` archives and resolve their dependencies from the local index.
+- Inspect package metadata and installation status with `dpm info`.
+- Upgrade installed packages by comparing Debian package versions.
 - Verify downloaded `.deb` archives against repository SHA256 checksums.
 - Extract `ar` archives and `tar` payloads compressed with gzip, xz, or zstd.
 - Track installed files for package removal and clear downloaded archives.
@@ -53,6 +58,9 @@ the updated `initramfs.cpio`.
 dpm update
 dpm search <pkg>
 dpm install <pkg>
+dpm install <path/to/file.deb>
+dpm info <pkg>
+dpm upgrade [pkg]
 dpm remove <pkg>
 dpm list
 dpm clean

@@ -15,6 +15,10 @@ pub struct PackageMeta {
     pub filename: String,
     pub sha256: String,
     pub size: u64,
+    #[serde(default)]
+    pub architecture: String,
+    #[serde(default)]
+    pub installed_size: u64,
     pub depends: Vec<String>,
     pub description: String,
 }
@@ -88,7 +92,7 @@ pub async fn load_index() -> Result<HashMap<String, PackageMeta>> {
     serde_json::from_slice(&contents).with_context(|| format!("parsing {INDEX_FILE}"))
 }
 
-fn parse_stanzas(contents: &str) -> Vec<HashMap<String, String>> {
+pub(crate) fn parse_stanzas(contents: &str) -> Vec<HashMap<String, String>> {
     let mut stanzas = Vec::new();
     let mut stanza: HashMap<String, String> = HashMap::new();
     let mut current_field: Option<String> = None;
@@ -136,6 +140,14 @@ fn parse_package(fields: &HashMap<String, String>, mirror: &str) -> Result<Optio
     let size = required("size")?
         .parse::<u64>()
         .with_context(|| format!("package {name} has invalid Size"))?;
+    let installed_size = fields
+        .get("installed-size")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .with_context(|| format!("package {name} has invalid Installed-Size"))
+        })
+        .unwrap_or(Ok(0))?;
     Ok(Some(PackageMeta {
         name: name.clone(),
         version: required("version")?.clone(),
@@ -143,6 +155,11 @@ fn parse_package(fields: &HashMap<String, String>, mirror: &str) -> Result<Optio
         filename: required("filename")?.clone(),
         sha256: required("sha256")?.clone(),
         size,
+        architecture: fields
+            .get("architecture")
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_owned()),
+        installed_size,
         depends: fields
             .get("depends")
             .map(|value| value.split(',').map(str::trim).map(str::to_owned).collect())
@@ -157,7 +174,7 @@ mod tests {
 
     #[test]
     fn parses_package_fields_and_folded_description() {
-        let contents = "Package: sample\nVersion: 1.2\nFilename: pool/sample.deb\nSHA256: abc\nSize: 42\nDepends: base (>= 1.0), helper | fallback\nDescription: short summary\n long description\n";
+        let contents = "Package: sample\nVersion: 1.2\nArchitecture: amd64\nFilename: pool/sample.deb\nSHA256: abc\nSize: 42\nInstalled-Size: 8\nDepends: base (>= 1.0), helper | fallback\nDescription: short summary\n long description\n";
         let stanzas = parse_stanzas(contents);
         let package = parse_package(&stanzas[0], "https://mirror.invalid")
             .expect("valid stanza")
@@ -167,5 +184,7 @@ mod tests {
         assert_eq!(package.depends, ["base (>= 1.0)", "helper | fallback"]);
         assert_eq!(package.description, "short summary\nlong description");
         assert_eq!(package.mirror, "https://mirror.invalid");
+        assert_eq!(package.architecture, "amd64");
+        assert_eq!(package.installed_size, 8);
     }
 }

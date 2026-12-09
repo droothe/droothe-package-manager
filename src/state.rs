@@ -11,6 +11,18 @@ pub struct InstalledPackage {
     pub name: String,
     pub version: String,
     pub files: Vec<String>,
+    #[serde(default)]
+    pub architecture: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub installed_size: u64,
+    #[serde(default)]
+    pub depends: Vec<String>,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 pub async fn load_installed() -> Result<HashMap<String, InstalledPackage>> {
@@ -25,6 +37,32 @@ pub async fn save_installed(packages: &HashMap<String, InstalledPackage>) -> Res
     fs::write(INSTALLED_FILE, contents)
         .await
         .with_context(|| format!("writing {INSTALLED_FILE}"))
+}
+
+pub async fn record_installed(
+    package: InstalledPackage,
+    installed: &mut HashMap<String, InstalledPackage>,
+) -> Result<()> {
+    if let Some(previous) = installed.get(&package.name) {
+        for file in &previous.files {
+            if package.files.contains(file) {
+                continue;
+            }
+            let path = validate_installed_path(file)?;
+            match fs::remove_file(path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("removing obsolete package file {}", path.display())
+                    })
+                }
+            }
+        }
+    }
+
+    installed.insert(package.name.clone(), package);
+    save_installed(installed).await
 }
 
 pub async fn remove_packages(
