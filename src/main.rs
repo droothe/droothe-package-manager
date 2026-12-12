@@ -95,6 +95,7 @@ async fn install(targets: &[String]) -> Result<()> {
         anyhow::bail!("specify at least one package to install");
     }
 
+    println!(":: Bağımlılıklar çözülüyor...");
     let package_index = index::load_index().await?;
     let mut installed = state::load_installed().await?;
     let (local_archives, package_names): (Vec<_>, Vec<_>) =
@@ -129,8 +130,24 @@ async fn install_packages(
     if packages.is_empty() {
         return Ok(0);
     }
-    let archives = downloader::download_packages(packages).await?;
-    for (package, archive) in packages.iter().zip(archives) {
+    println!(
+        ":: Kurulacak paketler ({}): {}",
+        packages.len(),
+        packages
+            .iter()
+            .map(|package| package.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let client = downloader::http_client()?;
+    for (index, package) in packages.iter().enumerate() {
+        let step = index + 1;
+        let archive = downloader::download_package(&client, package, step, packages.len()).await?;
+        println!(
+            "[{step}/{}] Açılıyor ve kuruluyor: {}...",
+            packages.len(),
+            package.name
+        );
         let files = extractor::extract_deb(Path::new(&archive))
             .with_context(|| format!("installing package {}", package.name))?;
         state::record_installed(
@@ -148,6 +165,7 @@ async fn install_packages(
             installed,
         )
         .await?;
+        println!(" tamam.");
     }
     Ok(packages.len())
 }
@@ -191,6 +209,8 @@ async fn install_local_deb(
         install_packages(&dependencies, installed).await?;
     }
 
+    println!(":: Kurulacak paketler (1): {}", control.package);
+    println!("[1/1] Açılıyor ve kuruluyor: {}...", control.package);
     let (size, sha256) = extractor::archive_metadata(path)?;
     let files = extractor::extract_deb(path)
         .with_context(|| format!("installing local package {}", control.package))?;
@@ -209,6 +229,7 @@ async fn install_local_deb(
         installed,
     )
     .await?;
+    println!(" tamam.");
     Ok(1)
 }
 
@@ -331,8 +352,11 @@ async fn remove(packages: &[String]) -> Result<()> {
         anyhow::bail!("specify at least one package to remove");
     }
     let mut installed = state::load_installed().await?;
-    state::remove_packages(packages, &mut installed).await?;
-    println!("Removed {} package(s).", packages.len());
+    let removed_files = state::remove_packages(packages, &mut installed).await?;
+    println!(
+        "Removed {removed_files} file(s) from {} package(s).",
+        packages.len()
+    );
     Ok(())
 }
 

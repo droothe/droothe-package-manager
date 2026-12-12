@@ -1,49 +1,34 @@
 use std::{
+    io::{self, Write},
     path::{Component, Path, PathBuf},
-    sync::Arc,
 };
 
 use anyhow::{Context, Result};
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::{self, File},
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::Semaphore,
 };
 
 use crate::{config::ARCHIVES_DIR, index::PackageMeta};
 
-const MAX_CONCURRENT_DOWNLOADS: usize = 6;
+pub fn http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("dpm/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("building HTTP client")
+}
 
-pub async fn download_packages(packages: &[PackageMeta]) -> Result<Vec<PathBuf>> {
+pub async fn download_package(
+    client: &reqwest::Client,
+    package: &PackageMeta,
+    step: usize,
+    total: usize,
+) -> Result<PathBuf> {
     fs::create_dir_all(ARCHIVES_DIR)
         .await
         .with_context(|| format!("creating {ARCHIVES_DIR}"))?;
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("dpm/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("building HTTP client")?;
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
-
-    stream::iter(packages.iter().cloned())
-        .map(|package| {
-            let client = client.clone();
-            let semaphore = Arc::clone(&semaphore);
-            async move {
-                let _permit = semaphore
-                    .acquire_owned()
-                    .await
-                    .context("download semaphore was closed")?;
-                download_one(&client, &package).await
-            }
-        })
-        .buffered(MAX_CONCURRENT_DOWNLOADS)
-        .try_collect()
-        .await
-}
-
-async fn download_one(client: &reqwest::Client, package: &PackageMeta) -> Result<PathBuf> {
     let path = cached_path(&package.filename)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -55,9 +40,14 @@ async fn download_one(client: &reqwest::Client, package: &PackageMeta) -> Result
         .await?
         .is_some_and(|hash| hash.eq_ignore_ascii_case(&package.sha256))
     {
+        println!(
+            "[{step}/{total}] İndiriliyor: {}... zaten mevcut.",
+            package.name
+        );
         return Ok(path);
     }
 
+    println!("[{step}/{total}] İndiriliyor: {}...", package.name);
     let url = format!(
         "{}/{}",
         package.mirror.trim_end_matches('/'),
@@ -72,6 +62,7 @@ async fn download_one(client: &reqwest::Client, package: &PackageMeta) -> Result
             }
         }
     }
+    println!();
     result?;
     Ok(path)
 }
@@ -89,38 +80,74 @@ async fn download_to_path(
         .with_context(|| format!("downloading {url}"))?
         .error_for_status()
         .with_context(|| format!("server returned an error for {url}"))?;
+    let content_length = response.content_length();
     let mut stream = response.bytes_stream();
     let mut file = File::create(path)
         .await
         .with_context(|| format!("creating archive {}", path.display()))?;
     let mut hasher = Sha256::new();
+    let mut downloaded = 0u64;
+    let mut buffer = [0u8; 8192];
 
-    while let Some(chunk) = stream
-        .next()
-        .await
-        .transpose()
-        .with_context(|| format!("receiving {url}"))?
-    {
-        hasher.update(&chunk);
-        file.write_all(&chunk)
+    let result = async {
+        while let Some(chunk) = stream
+            .next()
             .await
-            .with_context(|| format!("writing archive {}", path.display()))?;
-    }
-    file.flush()
-        .await
-        .with_context(|| format!("flushing archive {}", path.display()))?;
+            .transpose()
+            .with_context(|| format!("receiving {url}"))?
+        {
+            for incoming in chunk.chunks(buffer.len()) {
+                buffer[..incoming.len()].copy_from_slice(incoming);
+                let part = &buffer[..incoming.len()];
+                hasher.update(part);
+                file.write_all(part)
+                    .await
+                    .with_context(|| format!("writing archive {}", path.display()))?;
+                downloaded += part.len() as u64;
+                report_download_progress(downloaded, content_length)?;
+            }
+        }
+        file.flush()
+            .await
+            .with_context(|| format!("flushing archive {}", path.display()))?;
 
-    let actual_hash = hex::encode(hasher.finalize());
-    if !actual_hash.eq_ignore_ascii_case(&package.sha256) {
-        anyhow::bail!(
-            "SHA256 mismatch for {}: expected {}, got {}",
-            package.name,
-            package.sha256,
-            actual_hash
-        );
+        let actual_hash = hex::encode(hasher.finalize());
+        if !actual_hash.eq_ignore_ascii_case(&package.sha256) {
+            anyhow::bail!(
+                "SHA256 mismatch for {}: expected {}, got {}",
+                package.name,
+                package.sha256,
+                actual_hash
+            );
+        }
+        Ok(())
     }
+    .await;
 
-    Ok(())
+    result
+}
+
+pub(crate) fn report_download_progress(downloaded: u64, total: Option<u64>) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    if let Some(total) = total {
+        let percent = if total == 0 {
+            100
+        } else {
+            ((u128::from(downloaded) * 100) / u128::from(total)).min(100) as u64
+        };
+        let filled = (percent * 20 / 100) as usize;
+        let bar = format!("{}{}", "=".repeat(filled), " ".repeat(20 - filled));
+        write!(
+            stdout,
+            "\r  [{bar}] {percent}% ({}/{} KB)",
+            downloaded / 1024,
+            total / 1024
+        )
+    } else {
+        write!(stdout, "\r  İndiriliyor... {} KB", downloaded / 1024)
+    }
+    .context("writing download progress")?;
+    stdout.flush().context("flushing download progress")
 }
 
 async fn hash_file(path: &Path) -> Result<Option<String>> {
