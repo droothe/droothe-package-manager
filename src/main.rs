@@ -5,7 +5,7 @@ mod index;
 mod resolver;
 mod state;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -26,6 +26,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Update,
+    Pack {
+        source_dir: PathBuf,
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
     Search {
         query: String,
         #[arg(long)]
@@ -55,6 +60,10 @@ async fn main() -> Result<()> {
         about();
         return Ok(());
     }
+    if let Command::Pack { source_dir, output } = &command {
+        extractor::pack_dro(source_dir, output.as_deref())?;
+        return Ok(());
+    }
 
     config::init_directories().await?;
     match command {
@@ -62,6 +71,7 @@ async fn main() -> Result<()> {
             let packages = index::update_index().await?;
             println!("Updated package index ({} packages).", packages.len());
         }
+        Command::Pack { .. } => unreachable!("pack is handled before directory initialization"),
         Command::Search { query, all } => search(&query, all).await?,
         Command::Install { packages } => install(&packages).await?,
         Command::Info { package } => info(&package).await?,
@@ -80,8 +90,8 @@ fn about() {
          Author: Yavuz Selim Aydın (Droothe Design — https://droothedesign.com.tr)\n\
          Repository: https://github.com/droothe/ranix-dpm\n\
          Target: Static x86_64-unknown-linux-musl binary designed for Ranix OS\n\
-         Features: Debian Packages.gz indexing, recursive dependency resolution,\n\
-                   SHA256 verification, local and repository .deb installation,\n\
+         Features: Debian indexing, dependency resolution, SHA256 verification,\n\
+                   .deb and native .dro package creation and installation,\n\
                    package inspection and upgrades, removal, and cache cleanup."
     );
 }
@@ -153,8 +163,11 @@ async fn install(targets: &[String]) -> Result<()> {
     println!(":: Bağımlılıklar çözülüyor...");
     let package_index = index::load_index().await?;
     let mut installed = state::load_installed().await?;
-    let (local_archives, package_names): (Vec<_>, Vec<_>) =
-        targets.iter().partition(|target| is_local_deb(target));
+    let (dro_targets, other_targets): (Vec<_>, Vec<_>) =
+        targets.iter().partition(|target| is_dro_target(target));
+    let (local_archives, package_names): (Vec<_>, Vec<_>) = other_targets
+        .into_iter()
+        .partition(|target| is_local_deb(target));
 
     let packages = if package_names.is_empty() {
         Vec::new()
@@ -165,7 +178,7 @@ async fn install(targets: &[String]) -> Result<()> {
             &installed,
         )?
     };
-    if packages.is_empty() && local_archives.is_empty() {
+    if packages.is_empty() && local_archives.is_empty() && dro_targets.is_empty() {
         println!("All requested packages are already installed.");
         return Ok(());
     }
@@ -173,6 +186,14 @@ async fn install(targets: &[String]) -> Result<()> {
     let mut installed_count = install_packages(&packages, &mut installed).await?;
     for archive in local_archives {
         installed_count += install_local_deb(archive, &package_index, &mut installed).await?;
+    }
+    for package in dro_targets {
+        let archive = if is_http_url(package) {
+            downloader::download_dro_url(&downloader::http_client()?, package).await?
+        } else {
+            PathBuf::from(package)
+        };
+        installed_count += install_local_dro(&archive, &package_index, &mut installed).await?;
     }
     println!("Installed {installed_count} package(s).");
     Ok(())
@@ -232,24 +253,7 @@ async fn install_local_deb(
 ) -> Result<usize> {
     let path = Path::new(archive);
     let control = extractor::read_control_metadata(path)?;
-    let missing_dependencies: Vec<String> = control
-        .depends
-        .iter()
-        .filter_map(|dependency| {
-            let alternatives = resolver::dependency_names(dependency);
-            if alternatives
-                .iter()
-                .any(|dependency| installed.contains_key(*dependency))
-            {
-                return None;
-            }
-            alternatives
-                .iter()
-                .find(|dependency| package_index.contains_key(**dependency))
-                .or_else(|| alternatives.first())
-                .map(|dependency| (*dependency).to_owned())
-        })
-        .collect();
+    let missing_dependencies = unresolved_dependencies(&control.depends, package_index, installed);
 
     if !missing_dependencies.is_empty() && package_index.is_empty() {
         eprintln!(
@@ -288,12 +292,94 @@ async fn install_local_deb(
     Ok(1)
 }
 
+async fn install_local_dro(
+    archive: &Path,
+    package_index: &std::collections::HashMap<String, index::PackageMeta>,
+    installed: &mut std::collections::HashMap<String, InstalledPackage>,
+) -> Result<usize> {
+    let manifest = extractor::read_dro_manifest(archive)?;
+    let missing_dependencies = unresolved_dependencies(&manifest.depends, package_index, installed);
+    if !missing_dependencies.is_empty() {
+        let dependencies =
+            resolver::resolve_dependencies(&missing_dependencies, package_index, installed)
+                .with_context(|| format!("resolving dependencies for {}", manifest.name))?;
+        install_packages(&dependencies, installed).await?;
+    }
+
+    println!(
+        ":: Kurulacak paket: {} {}...",
+        manifest.name, manifest.version
+    );
+    println!(":: Paket verisi çıkarılıyor...");
+    let files = extractor::extract_dro(archive, Path::new("/"))
+        .with_context(|| format!("installing native package {}", manifest.name))?;
+    let (size, sha256) = extractor::archive_metadata(archive)?;
+    state::record_installed(
+        InstalledPackage {
+            name: manifest.name,
+            version: manifest.version,
+            files,
+            architecture: manifest.arch,
+            size,
+            installed_size: 0,
+            depends: manifest.depends,
+            sha256,
+            description: manifest.description,
+        },
+        installed,
+    )
+    .await?;
+    println!(":: Paket kuruldu.");
+    Ok(1)
+}
+
+fn unresolved_dependencies(
+    depends: &[String],
+    package_index: &std::collections::HashMap<String, index::PackageMeta>,
+    installed: &std::collections::HashMap<String, InstalledPackage>,
+) -> Vec<String> {
+    depends
+        .iter()
+        .filter_map(|dependency| {
+            let alternatives = resolver::dependency_names(dependency);
+            if alternatives
+                .iter()
+                .any(|dependency| installed.contains_key(*dependency))
+            {
+                return None;
+            }
+            alternatives
+                .iter()
+                .find(|dependency| package_index.contains_key(**dependency))
+                .or_else(|| alternatives.first())
+                .map(|dependency| (*dependency).to_owned())
+        })
+        .collect()
+}
+
 fn is_local_deb(target: &str) -> bool {
     Path::new(target)
         .extension()
         .and_then(|extension| extension.to_str())
         == Some("deb")
         || Path::new(target).is_file()
+}
+
+fn is_dro_target(target: &str) -> bool {
+    if is_http_url(target) {
+        return target
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|path| path.to_ascii_lowercase().ends_with(".dro"));
+    }
+    Path::new(target)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("dro"))
+}
+
+fn is_http_url(target: &str) -> bool {
+    reqwest::Url::parse(target).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 async fn info(name: &str) -> Result<()> {
@@ -457,6 +543,8 @@ async fn clean() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::{ranked_search_results, search_result_limit, Cli, Command};
     use crate::index::PackageMeta;
     use clap::Parser;
@@ -510,6 +598,18 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::Search { query, all: true } if query == "lib"
+        ));
+    }
+
+    #[test]
+    fn pack_accepts_an_explicit_output_path() {
+        let cli = Cli::try_parse_from(["dpm", "pack", "source", "-o", "package.dro"])
+            .expect("pack command parses");
+        assert!(matches!(
+            cli.command,
+            Command::Pack { source_dir, output: Some(output) }
+                if source_dir == PathBuf::from("source")
+                    && output == PathBuf::from("package.dro")
         ));
     }
 }
