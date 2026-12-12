@@ -1,9 +1,9 @@
 # ranix-dpm
 
-`dpm` is a lightweight, static Debian package manager built in Rust for Ranix OS.
-It reads Debian `Packages.gz` indexes, resolves dependencies recursively, verifies
-package archives with SHA256, extracts `.deb` files, and records installed files
-so packages can be removed cleanly.
+`dpm` is a lightweight, static package manager built in Rust for Ranix OS. It
+reads Debian `Packages.gz` indexes, resolves dependencies recursively, verifies
+Debian archives with SHA256, creates and installs native `.dro` packages, and
+records installed files so packages can be removed cleanly.
 
 Repository: <https://github.com/droothe/ranix-dpm> (v0.2.0)
 
@@ -12,6 +12,7 @@ Repository: <https://github.com/droothe/ranix-dpm> (v0.2.0)
 - Index and search Debian package repositories.
 - Resolve and install dependencies recursively.
 - Install local `.deb` archives and resolve their dependencies from the local index.
+- Create and install native `.dro` packages containing a JSON manifest and root filesystem data.
 - Inspect package metadata and installation status with `dpm info`.
 - Upgrade installed packages by comparing Debian package versions.
 - Verify downloaded `.deb` archives against repository SHA256 checksums.
@@ -56,9 +57,11 @@ the updated `initramfs.cpio`.
 
 ```text
 dpm update
+dpm pack <source-dir> [-o <output.dro>]
 dpm search <pkg> [--all]
 dpm install <pkg>
 dpm install <path/to/file.deb>
+dpm install <path/to/file.dro>
 dpm info <pkg>
 dpm upgrade [pkg]
 dpm remove <pkg>
@@ -74,6 +77,12 @@ under `/var/lib/dpm` and `/var/cache/dpm`; installing and removing packages
 requires permission to write to the target filesystem.
 Search results are ranked by relevance and limited to 25 by default; use
 `dpm search <pkg> --all` to list every match.
+
+Native `.dro` source directories contain a `manifest.json` file (`name`,
+`version`, `arch`, `description`, and `depends`) and a `data/` directory whose
+contents are installed relative to `/`. Create an archive with
+`dpm pack <source-dir>` or specify its output path with `-o`. Install `.dro`
+packages from a local path or an HTTP(S) URL.
 
 ## Author & License
 

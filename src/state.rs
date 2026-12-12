@@ -1,4 +1,7 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -48,8 +51,8 @@ pub async fn record_installed(
             if package.files.contains(file) {
                 continue;
             }
-            let path = validate_installed_path(file)?;
-            match fs::remove_file(path).await {
+            let path = validate_installed_path(file, Path::new("/"))?;
+            match fs::remove_file(&path).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -69,10 +72,23 @@ pub async fn remove_packages(
     names: &[String],
     installed: &mut HashMap<String, InstalledPackage>,
 ) -> Result<usize> {
+    let removed_files = remove_package_files(names, installed, Path::new("/")).await?;
+    save_installed(installed).await?;
+    Ok(removed_files)
+}
+
+pub(crate) async fn remove_package_files(
+    names: &[String],
+    installed: &mut HashMap<String, InstalledPackage>,
+    filesystem_root: &Path,
+) -> Result<usize> {
     let file_count = names.iter().try_fold(0usize, |count, name| {
         let package = installed
             .get(name)
             .with_context(|| format!("package {name} is not installed"))?;
+        for file in &package.files {
+            validate_installed_path(file, filesystem_root)?;
+        }
         Ok::<_, anyhow::Error>(count + package.files.len())
     })?;
     println!(":: Kaldırılacak dosya sayısı: {file_count}");
@@ -85,7 +101,7 @@ pub async fn remove_packages(
         let mut package_removed = 0;
         println!("[{}/{}] Kaldırılıyor: {}...", index + 1, names.len(), name);
         for file in package.files.iter().rev() {
-            let path = validate_installed_path(file)?;
+            let path = validate_installed_path(file, filesystem_root)?;
             match fs::remove_file(&path).await {
                 Ok(()) => {
                     package_removed += 1;
@@ -102,11 +118,10 @@ pub async fn remove_packages(
         println!(" tamam ({package_removed} dosya).");
     }
 
-    save_installed(installed).await?;
     Ok(removed_files)
 }
 
-fn validate_installed_path(path: &str) -> Result<&Path> {
+fn validate_installed_path(path: &str, filesystem_root: &Path) -> Result<PathBuf> {
     let parsed = Path::new(path);
     let mut components = parsed.components();
     if !matches!(components.next(), Some(std::path::Component::RootDir)) {
@@ -120,5 +135,59 @@ fn validate_installed_path(path: &str) -> Result<&Path> {
     {
         anyhow::bail!("unsafe installed path in state: {path}");
     }
-    Ok(parsed)
+    let relative_path = remaining
+        .iter()
+        .fold(PathBuf::new(), |mut path, component| {
+            if let std::path::Component::Normal(part) = component {
+                path.push(part);
+            }
+            path
+        });
+    Ok(filesystem_root.join(relative_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, fs};
+
+    use super::{remove_package_files, InstalledPackage};
+
+    #[tokio::test]
+    async fn removes_files_recorded_for_a_native_package() {
+        let root = std::env::temp_dir().join(format!(
+            "dpm-state-remove-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock is after Unix epoch")
+                .as_nanos()
+        ));
+        let package_file = root.join("usr/share/native/hello.txt");
+        fs::create_dir_all(package_file.parent().expect("file has a parent"))
+            .expect("create package directory");
+        fs::write(&package_file, "native package").expect("write package file");
+
+        let mut installed = HashMap::from([(
+            "native-demo".to_owned(),
+            InstalledPackage {
+                name: "native-demo".to_owned(),
+                version: "1".to_owned(),
+                files: vec!["/usr/share/native/hello.txt".to_owned()],
+                architecture: "x86_64".to_owned(),
+                size: 0,
+                installed_size: 0,
+                depends: Vec::new(),
+                sha256: String::new(),
+                description: String::new(),
+            },
+        )]);
+        let removed = remove_package_files(&["native-demo".to_owned()], &mut installed, &root)
+            .await
+            .expect("remove installed package files");
+
+        assert_eq!(removed, 1);
+        assert!(!package_file.exists());
+        assert!(!installed.contains_key("native-demo"));
+        fs::remove_dir_all(&root).expect("remove test directory");
+    }
 }

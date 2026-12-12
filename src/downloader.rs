@@ -20,6 +20,87 @@ pub fn http_client() -> Result<reqwest::Client> {
         .context("building HTTP client")
 }
 
+pub async fn download_dro_url(client: &reqwest::Client, url: &str) -> Result<PathBuf> {
+    let parsed_url =
+        reqwest::Url::parse(url).with_context(|| format!("invalid package URL {url}"))?;
+    if !matches!(parsed_url.scheme(), "http" | "https")
+        || !parsed_url
+            .path_segments()
+            .and_then(Iterator::last)
+            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".dro"))
+    {
+        anyhow::bail!("package URL must point to an HTTP(S) .dro file");
+    }
+
+    fs::create_dir_all(ARCHIVES_DIR)
+        .await
+        .with_context(|| format!("creating {ARCHIVES_DIR}"))?;
+    let filename = format!(
+        "dro-{}.dro",
+        hex::encode(Sha256::digest(parsed_url.as_str().as_bytes()))
+    );
+    let path = Path::new(ARCHIVES_DIR).join(filename);
+    println!(":: Paket indiriliyor: {url}...");
+    let result = download_url_to_path(client, &parsed_url, &path).await;
+    println!();
+    if result.is_err() {
+        if let Err(error) = fs::remove_file(&path).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error)
+                    .with_context(|| format!("removing incomplete package {}", path.display()));
+            }
+        }
+    }
+    result?;
+    Ok(path)
+}
+
+async fn download_url_to_path(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    path: &Path,
+) -> Result<()> {
+    let response = client
+        .get(url.clone())
+        .send()
+        .await
+        .with_context(|| format!("downloading {url}"))?
+        .error_for_status()
+        .with_context(|| format!("server returned an error for {url}"))?;
+    let content_length = response.content_length();
+    let mut stream = response.bytes_stream();
+    let mut file = File::create(path)
+        .await
+        .with_context(|| format!("creating package {}", path.display()))?;
+    let mut downloaded = 0u64;
+    let mut buffer = [0u8; 8192];
+
+    let result = async {
+        while let Some(chunk) = stream
+            .next()
+            .await
+            .transpose()
+            .with_context(|| format!("receiving {url}"))?
+        {
+            for incoming in chunk.chunks(buffer.len()) {
+                buffer[..incoming.len()].copy_from_slice(incoming);
+                let part = &buffer[..incoming.len()];
+                file.write_all(part)
+                    .await
+                    .with_context(|| format!("writing package {}", path.display()))?;
+                downloaded += incoming.len() as u64;
+                report_download_progress(downloaded, content_length)?;
+            }
+        }
+        file.flush()
+            .await
+            .with_context(|| format!("flushing package {}", path.display()))?;
+        Ok(())
+    }
+    .await;
+    result
+}
+
 pub async fn download_package(
     client: &reqwest::Client,
     package: &PackageMeta,
