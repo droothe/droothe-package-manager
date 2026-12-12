@@ -56,7 +56,7 @@ the updated `initramfs.cpio`.
 
 ```text
 dpm update
-dpm search <pkg>
+dpm search <pkg> [--all]
 dpm install <pkg>
 dpm install <path/to/file.deb>
 dpm info <pkg>
@@ -72,6 +72,8 @@ Bookworm `main` repository. Source entries use the format
 `<mirror> <suite> <component...>`. Package indexes and archives are stored
 under `/var/lib/dpm` and `/var/cache/dpm`; installing and removing packages
 requires permission to write to the target filesystem.
+Search results are ranked by relevance and limited to 25 by default; use
+`dpm search <pkg> --all` to list every match.
 
 ## Author & License
 

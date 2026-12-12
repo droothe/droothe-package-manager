@@ -26,11 +26,23 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Update,
-    Search { query: String },
-    Install { packages: Vec<String> },
-    Info { package: String },
-    Upgrade { package: Option<String> },
-    Remove { packages: Vec<String> },
+    Search {
+        query: String,
+        #[arg(long)]
+        all: bool,
+    },
+    Install {
+        packages: Vec<String>,
+    },
+    Info {
+        package: String,
+    },
+    Upgrade {
+        package: Option<String>,
+    },
+    Remove {
+        packages: Vec<String>,
+    },
     List,
     Clean,
     About,
@@ -50,7 +62,7 @@ async fn main() -> Result<()> {
             let packages = index::update_index().await?;
             println!("Updated package index ({} packages).", packages.len());
         }
-        Command::Search { query } => search(&query).await?,
+        Command::Search { query, all } => search(&query, all).await?,
         Command::Install { packages } => install(&packages).await?,
         Command::Info { package } => info(&package).await?,
         Command::Upgrade { package } => upgrade(package.as_deref()).await?,
@@ -74,20 +86,63 @@ fn about() {
     );
 }
 
-async fn search(query: &str) -> Result<()> {
+async fn search(query: &str, all: bool) -> Result<()> {
     let index = index::load_index().await?;
-    let query = query.to_lowercase();
-    for package in index.values().filter(|package| {
-        package.name.to_lowercase().contains(&query)
-            || package.description.to_lowercase().contains(&query)
-    }) {
+    let results = ranked_search_results(query, index.values());
+    let shown = search_result_limit(results.len(), all);
+    for package in results.iter().take(shown) {
         println!(
             "{} - {}",
             package.name,
             package.description.lines().next().unwrap_or("")
         );
     }
+    if shown < results.len() {
+        println!(
+            "... ve {} sonuç daha (--all ile tümünü gör)",
+            results.len() - shown
+        );
+    }
     Ok(())
+}
+
+fn ranked_search_results<'a>(
+    query: &str,
+    packages: impl Iterator<Item = &'a index::PackageMeta>,
+) -> Vec<&'a index::PackageMeta> {
+    let query = query.to_lowercase();
+    let mut results: Vec<_> = packages
+        .filter_map(|package| {
+            let name = package.name.to_lowercase();
+            let rank = if name == query {
+                0
+            } else if name.starts_with(&query) {
+                1
+            } else if name.contains(&query) {
+                2
+            } else if package.description.to_lowercase().contains(&query) {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, name, package))
+        })
+        .collect();
+    results.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.name.cmp(&right.2.name))
+    });
+    results.into_iter().map(|(_, _, package)| package).collect()
+}
+
+fn search_result_limit(result_count: usize, all: bool) -> usize {
+    if all {
+        result_count
+    } else {
+        result_count.min(25)
+    }
 }
 
 async fn install(targets: &[String]) -> Result<()> {
@@ -398,4 +453,63 @@ async fn clean() -> Result<()> {
     }
     println!("Removed {removed} cached archive item(s).");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ranked_search_results, search_result_limit, Cli, Command};
+    use crate::index::PackageMeta;
+    use clap::Parser;
+
+    fn package(name: &str, description: &str) -> PackageMeta {
+        PackageMeta {
+            name: name.to_owned(),
+            version: "1".to_owned(),
+            mirror: String::new(),
+            filename: String::new(),
+            sha256: String::new(),
+            size: 0,
+            architecture: String::new(),
+            installed_size: 0,
+            depends: Vec::new(),
+            description: description.to_owned(),
+        }
+    }
+
+    #[test]
+    fn ranks_search_results_by_name_then_description() {
+        let packages = [
+            package("glibc", ""),
+            package("zeta", "contains lib in the description"),
+            package("libc-bin", ""),
+            package("lib", ""),
+            package("libav", ""),
+        ];
+        let results = ranked_search_results("LIB", packages.iter());
+
+        assert_eq!(
+            results
+                .iter()
+                .map(|package| package.name.as_str())
+                .collect::<Vec<_>>(),
+            ["lib", "libav", "libc-bin", "glibc", "zeta"]
+        );
+    }
+
+    #[test]
+    fn limits_search_results_unless_all_is_requested() {
+        assert_eq!(search_result_limit(30, false), 25);
+        assert_eq!(search_result_limit(30, true), 30);
+        assert_eq!(search_result_limit(10, false), 10);
+    }
+
+    #[test]
+    fn search_accepts_the_all_flag() {
+        let cli =
+            Cli::try_parse_from(["dpm", "search", "lib", "--all"]).expect("search --all parses");
+        assert!(matches!(
+            cli.command,
+            Command::Search { query, all: true } if query == "lib"
+        ));
+    }
 }
