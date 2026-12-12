@@ -1,11 +1,18 @@
-use std::{collections::HashMap, io::Read};
+use std::{
+    collections::HashMap,
+    io::{self, Read, Write},
+};
 
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 
-use crate::config::{INDEX_FILE, SOURCES_LIST};
+use crate::{
+    config::{INDEX_FILE, SOURCES_LIST},
+    downloader::report_download_progress,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PackageMeta {
@@ -27,10 +34,7 @@ pub async fn update_index() -> Result<HashMap<String, PackageMeta>> {
     let sources = fs::read_to_string(SOURCES_LIST)
         .await
         .with_context(|| format!("reading {SOURCES_LIST}"))?;
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("dpm/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("building HTTP client")?;
+    let client = crate::downloader::http_client()?;
     let mut packages = HashMap::new();
 
     for (line_number, line) in sources.lines().enumerate() {
@@ -53,6 +57,7 @@ pub async fn update_index() -> Result<HashMap<String, PackageMeta>> {
         let mirror = mirror.trim_end_matches('/');
         for component in components {
             let url = format!("{mirror}/dists/{suite}/{component}/binary-amd64/Packages.gz");
+            println!(":: Depo güncelleniyor: {url}...");
             let response = client
                 .get(&url)
                 .send()
@@ -60,21 +65,54 @@ pub async fn update_index() -> Result<HashMap<String, PackageMeta>> {
                 .with_context(|| format!("fetching {url}"))?
                 .error_for_status()
                 .with_context(|| format!("server returned an error for {url}"))?;
-            let compressed = response
-                .bytes()
-                .await
-                .with_context(|| format!("reading {url}"))?;
-            let mut decoder = GzDecoder::new(compressed.as_ref());
-            let mut contents = String::new();
-            decoder
-                .read_to_string(&mut contents)
-                .with_context(|| format!("decompressing package index from {url}"))?;
-
-            for stanza in parse_stanzas(&contents) {
-                if let Some(package) = parse_package(&stanza, mirror)? {
-                    packages.insert(package.name.clone(), package);
+            let content_length = response.content_length();
+            let mut response_stream = response.bytes_stream();
+            let mut compressed = Vec::new();
+            let mut downloaded = 0u64;
+            let mut buffer = [0u8; 8192];
+            let download_result: Result<()> = async {
+                while let Some(chunk) = response_stream
+                    .next()
+                    .await
+                    .transpose()
+                    .with_context(|| format!("reading {url}"))?
+                {
+                    for incoming in chunk.chunks(buffer.len()) {
+                        buffer[..incoming.len()].copy_from_slice(incoming);
+                        compressed.extend_from_slice(&buffer[..incoming.len()]);
+                        downloaded += incoming.len() as u64;
+                        report_download_progress(downloaded, content_length)?;
+                    }
                 }
+                Ok(())
             }
+            .await;
+            println!();
+            download_result?;
+
+            print!(":: Paket indeksi ayrıştırılıyor...");
+            io::stdout()
+                .flush()
+                .context("flushing index parsing status")?;
+            let mut decoder = GzDecoder::new(compressed.as_slice());
+            let mut contents = String::new();
+            let parse_result = decoder
+                .read_to_string(&mut contents)
+                .with_context(|| format!("decompressing package index from {url}"))
+                .and_then(|_| {
+                    for stanza in parse_stanzas(&contents) {
+                        if let Some(package) = parse_package(&stanza, mirror)? {
+                            packages.insert(package.name.clone(), package);
+                        }
+                    }
+                    Ok(())
+                });
+            if let Err(error) = parse_result {
+                println!();
+                return Err(error);
+            }
+
+            println!(" tamamlandı ({} paket).", packages.len());
         }
     }
 

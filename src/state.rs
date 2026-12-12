@@ -68,15 +68,29 @@ pub async fn record_installed(
 pub async fn remove_packages(
     names: &[String],
     installed: &mut HashMap<String, InstalledPackage>,
-) -> Result<()> {
-    for name in names {
+) -> Result<usize> {
+    let file_count = names.iter().try_fold(0usize, |count, name| {
         let package = installed
             .get(name)
             .with_context(|| format!("package {name} is not installed"))?;
+        Ok::<_, anyhow::Error>(count + package.files.len())
+    })?;
+    println!(":: Kaldırılacak dosya sayısı: {file_count}");
+
+    let mut removed_files = 0;
+    for (index, name) in names.iter().enumerate() {
+        let package = installed
+            .get(name)
+            .with_context(|| format!("package {name} is not installed"))?;
+        let mut package_removed = 0;
+        println!("[{}/{}] Kaldırılıyor: {}...", index + 1, names.len(), name);
         for file in package.files.iter().rev() {
             let path = validate_installed_path(file)?;
             match fs::remove_file(&path).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    package_removed += 1;
+                    removed_files += 1;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(error)
@@ -85,9 +99,11 @@ pub async fn remove_packages(
             }
         }
         installed.remove(name);
+        println!(" tamam ({package_removed} dosya).");
     }
 
-    save_installed(installed).await
+    save_installed(installed).await?;
+    Ok(removed_files)
 }
 
 fn validate_installed_path(path: &str) -> Result<&Path> {
